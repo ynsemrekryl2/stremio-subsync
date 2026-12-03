@@ -831,7 +831,10 @@ async fn respond(
     // The filename goes to the dashboard alone, behind the token.
     events::record_labeled(
         "request",
-        format!("subtitles request kind={kind} hints={hints:?}"),
+        format!(
+            "subtitles request kind={kind} hints={hints:?} client={}",
+            client(headers)
+        ),
         hints.filename.clone(),
     );
     // Kept in memory only, to find this request's menu again; on disk only
@@ -990,8 +993,23 @@ fn menu_list(
     ))
 }
 
+/// How the app asking names itself (its `User-Agent`), to tell Stremio's
+/// apps apart (SS-079): Android TV, unlike desktop and Apple TV, shows a
+/// `lang` that is not a language code as a blank group. Quoted and cut
+/// short; `none` when it does not say.
+fn client(headers: &HeaderMap) -> String {
+    match headers
+        .get(header::USER_AGENT)
+        .map(|v| String::from_utf8_lossy(v.as_bytes()))
+    {
+        Some(agent) => format!("{:?}", agent.chars().take(200).collect::<String>()),
+        None => "none".to_owned(),
+    }
+}
+
 async fn menu_srt(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path((token, entry, file)): Path<(String, u64, String)>,
 ) -> Response {
     if !state.authorized(&token) {
@@ -1017,8 +1035,9 @@ async fn menu_srt(
     // Whether Stremio fetches the file again on each pick (SS-042).
     event!(
         "fetch",
-        "subtitle fetched entry={entry} n={n} bytes={}",
-        srt.as_ref().map_or(0, String::len)
+        "subtitle fetched entry={entry} n={n} bytes={} client={}",
+        srt.as_ref().map_or(0, String::len),
+        client(&headers)
     );
     match srt {
         // `no-store`, so a later pick can get a longer file.
@@ -2760,6 +2779,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn requests_say_which_app_asked() {
+        let state = AppState::new(TOKEN.to_owned()).unwrap();
+        state.menus.lock().unwrap().insert(
+            "movie/tt1/B.mkv/0".to_owned(),
+            offered(),
+            menu::now_s(),
+            menu::KEEP_FOUND_S,
+        );
+        let app = router(state);
+        let agent = format!("Stremio \"TV\" {}", "x".repeat(300));
+        let before = crate::events::since(0).next;
+        for uri in [
+            format!("/{TOKEN}/subtitles/movie/tt1/filename=B.mkv.json"),
+            format!("/{TOKEN}/sub/0/1.srt"),
+        ] {
+            let request = Request::get(uri)
+                .header(header::HOST, "127.0.0.1:7000")
+                .header(header::USER_AGENT, agent.as_str())
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let shown = format!("client=\"Stremio \\\"TV\\\" {}\"", "x".repeat(187));
+        let events = crate::events::since(before).events;
+        for area in ["request", "fetch"] {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.area == area && e.line.ends_with(&shown)),
+                "{area}: {events:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn cached_menu_is_listed_and_served() {
         let state = AppState::new(TOKEN.to_owned()).unwrap();
         state.menus.lock().unwrap().insert(
@@ -2789,7 +2844,10 @@ mod tests {
         let before = crate::events::since(0).next;
         let (status, body) = call(&app, format!("/{TOKEN}/sub/0/1.srt")).await;
         assert_eq!((status, body.as_str()), (StatusCode::OK, SRT));
-        let fetched = format!("subtitle fetched entry=0 n=1 bytes={}", SRT.len());
+        let fetched = format!(
+            "subtitle fetched entry=0 n=1 bytes={} client=none",
+            SRT.len()
+        );
         assert!(
             crate::events::since(before)
                 .events
