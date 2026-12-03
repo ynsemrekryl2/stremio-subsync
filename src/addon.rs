@@ -962,6 +962,7 @@ fn menu_list(
         .and_then(|v| v.to_str().ok())
         .filter(|p| *p == "https")
         .unwrap_or("http");
+    let names = shows_names(headers);
     let subtitles: Vec<Value> = entries
         .iter()
         .enumerate()
@@ -970,7 +971,7 @@ fn menu_list(
             json!({
                 "id": format!("subsync-{entry}-{n}"),
                 "url": format!("{scheme}://{host}/{token}/sub/{entry}/{n}.srt"),
-                "lang": offered.lang,
+                "lang": menu_lang(&offered.lang, &state.lang, names),
             })
         })
         .collect();
@@ -991,6 +992,29 @@ fn menu_list(
         Json(SubtitlesResponse { subtitles }).into_response(),
         offered,
     ))
+}
+
+/// Whether the app asking shows a subtitle's `lang` as it is, so a name such
+/// as "Türkçe çeviri" can stand there (SS-079). Apple's apps
+/// (`apple-macos/…`) do; Android TV sends no `User-Agent` and makes a group
+/// name from a language code only, so a name there is a blank group. Apps
+/// not known to show names get codes.
+fn shows_names(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::USER_AGENT)
+        .is_some_and(|v| v.as_bytes().starts_with(b"apple-"))
+}
+
+/// The `lang` of a menu entry for an app that shows `names` or not: for one
+/// that does not, a name (anything but a three-letter code) becomes `code`,
+/// the language looked for.
+fn menu_lang(lang: &str, code: &str, names: bool) -> String {
+    let is_code = lang.len() == 3 && lang.bytes().all(|b| b.is_ascii_lowercase());
+    if names || is_code || code.is_empty() {
+        lang.to_owned()
+    } else {
+        code.to_owned()
+    }
 }
 
 /// How the app asking names itself (its `User-Agent`), to tell Stremio's
@@ -2757,9 +2781,11 @@ mod tests {
         assert_eq!(langs, vec![menu::NOTICE_LANG, "eng"]);
     }
 
+    /// Asks as Apple's apps do, which show a menu entry's name (SS-079).
     async fn call(app: &Router, uri: String) -> (StatusCode, String) {
         let request = Request::get(uri)
             .header(header::HOST, "127.0.0.1:7000")
+            .header(header::USER_AGENT, APPLE)
             .body(Body::empty())
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
@@ -2770,12 +2796,65 @@ mod tests {
 
     const SRT: &str = "1\n00:00:01,000 --> 00:00:02,000\nx\n\n";
 
+    const APPLE: &str = "apple-macos/2.1.3 (Mac17,3; macOS 27.2.1)";
+
     fn offered() -> Vec<menu::MenuEntry> {
         vec![menu::MenuEntry {
             lang: "tur".to_owned(),
             srt: SRT.to_owned(),
             translated: false,
         }]
+    }
+
+    #[tokio::test]
+    async fn names_go_only_to_apps_that_show_them() {
+        let state = AppState::new(TOKEN.to_owned())
+            .unwrap()
+            .with_subtitle_sources(Vec::new(), "tur".to_owned());
+        let entry = |lang: &str| menu::MenuEntry {
+            lang: lang.to_owned(),
+            srt: SRT.to_owned(),
+            translated: false,
+        };
+        state.menus.lock().unwrap().insert(
+            "movie/tt1/C.mkv/0".to_owned(),
+            vec![
+                entry("tur"),
+                entry("Türkçe çeviri"),
+                entry(menu::NOTICE_LANG),
+                entry("eng"),
+            ],
+            menu::now_s(),
+            menu::KEEP_FOUND_S,
+        );
+        let app = router(state);
+        let uri = format!("/{TOKEN}/subtitles/movie/tt1/filename=C.mkv.json");
+        // Android TV sends no User-Agent; an unknown app is treated the same.
+        for agent in [None, Some("okhttp/4.12.0"), Some(APPLE)] {
+            let mut request = Request::get(uri.as_str()).header(header::HOST, "127.0.0.1:7000");
+            if let Some(agent) = agent {
+                request = request.header(header::USER_AGENT, agent);
+            }
+            let response = app
+                .clone()
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let list: Value = serde_json::from_slice(&body).unwrap();
+            let langs: Vec<&str> = list["subtitles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["lang"].as_str().unwrap())
+                .collect();
+            let expected = if agent == Some(APPLE) {
+                vec!["tur", "Türkçe çeviri", menu::NOTICE_LANG, "eng"]
+            } else {
+                vec!["tur", "tur", "tur", "eng"]
+            };
+            assert_eq!(langs, expected, "{agent:?}");
+        }
     }
 
     #[tokio::test]
@@ -2845,7 +2924,7 @@ mod tests {
         let (status, body) = call(&app, format!("/{TOKEN}/sub/0/1.srt")).await;
         assert_eq!((status, body.as_str()), (StatusCode::OK, SRT));
         let fetched = format!(
-            "subtitle fetched entry=0 n=1 bytes={} client=none",
+            "subtitle fetched entry=0 n=1 bytes={} client={APPLE:?}",
             SRT.len()
         );
         assert!(
