@@ -962,17 +962,21 @@ fn menu_list(
         .and_then(|v| v.to_str().ok())
         .filter(|p| *p == "https")
         .unwrap_or("http");
-    let names = shows_names(headers);
     let subtitles: Vec<Value> = entries
         .iter()
         .enumerate()
         .map(|(i, offered)| {
             let n = i + 1;
-            json!({
+            let (lang, name) = shown(offered, &state.lang);
+            let mut item = json!({
                 "id": format!("subsync-{entry}-{n}"),
                 "url": format!("{scheme}://{host}/{token}/sub/{entry}/{n}.srt"),
-                "lang": menu_lang(&offered.lang, &state.lang, names),
-            })
+                "lang": lang,
+            });
+            if let Some(name) = name {
+                item["label"] = json!(name);
+            }
+            item
         })
         .collect();
     let offered = subtitles.len();
@@ -994,33 +998,32 @@ fn menu_list(
     ))
 }
 
-/// Whether the app asking shows a subtitle's `lang` as it is, so a name such
-/// as "Türkçe çeviri" can stand there (SS-079). Apple's apps
-/// (`apple-macos/…`) do; Android TV sends no `User-Agent` and makes a group
-/// name from a language code only, so a name there is a blank group. Apps
-/// not known to show names get codes.
-fn shows_names(headers: &HeaderMap) -> bool {
-    headers
-        .get(header::USER_AGENT)
-        .is_some_and(|v| v.as_bytes().starts_with(b"apple-"))
-}
+/// The name a translation is listed under, in `label` (SS-079).
+const TRANSLATION_LABEL: &str = "SubSync çeviri";
 
-/// The `lang` of a menu entry for an app that shows `names` or not: for one
-/// that does not, a name (anything but a three-letter code) becomes `code`,
-/// the language looked for.
-fn menu_lang(lang: &str, code: &str, names: bool) -> String {
+/// The `lang` of a menu entry and the name it is listed under, if any
+/// (SS-079). Every app gets a language code: Android TV makes a group name
+/// from the code alone, so a name in `lang` was a blank group there. An
+/// entry kept under a name (a translation, a notice) goes under `code`, the
+/// language looked for, and keeps its name in `label`, a field outside
+/// Stremio's documented ones that an app may show or leave.
+fn shown(offered: &menu::MenuEntry, code: &str) -> (String, Option<String>) {
+    let lang = &offered.lang;
     let is_code = lang.len() == 3 && lang.bytes().all(|b| b.is_ascii_lowercase());
-    if names || is_code || code.is_empty() {
-        lang.to_owned()
-    } else {
-        code.to_owned()
+    if is_code {
+        return (lang.clone(), None);
     }
+    let name = if offered.translated {
+        TRANSLATION_LABEL.to_owned()
+    } else {
+        lang.clone()
+    };
+    let lang = if code.is_empty() { lang } else { code };
+    (lang.to_owned(), Some(name))
 }
 
 /// How the app asking names itself (its `User-Agent`), to tell Stremio's
-/// apps apart (SS-079): Android TV, unlike desktop and Apple TV, shows a
-/// `lang` that is not a language code as a blank group. Quoted and cut
-/// short; `none` when it does not say.
+/// apps apart (SS-079). Quoted and cut short; `none` when it does not say.
 fn client(headers: &HeaderMap) -> String {
     match headers
         .get(header::USER_AGENT)
@@ -1748,7 +1751,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         let list: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(list["subtitles"][0]["lang"], menu::NOTICE_LANG);
+        assert_eq!(listed_as(&list["subtitles"][0]), menu::NOTICE_LANG);
         let path = list["subtitles"][0]["url"]
             .as_str()
             .unwrap()
@@ -2496,15 +2499,25 @@ mod tests {
         )
     }
 
+    /// What a menu entry is listed as: its name if it has one, else its
+    /// language (SS-079).
+    fn listed_as(entry: &Value) -> String {
+        entry["label"]
+            .as_str()
+            .or(entry["lang"].as_str())
+            .unwrap()
+            .to_owned()
+    }
+
     /// The menu's languages and the path of each entry's file.
     /// The menu's names, a notice by its kind: every notice has one name,
     /// so its file tells which it is.
     async fn names(app: &Router, list: &Value) -> Vec<String> {
         let mut out = Vec::new();
         for entry in list["subtitles"].as_array().unwrap() {
-            let lang = entry["lang"].as_str().unwrap();
+            let lang = listed_as(entry);
             if lang != menu::NOTICE_LANG {
-                out.push(lang.to_owned());
+                out.push(lang);
                 continue;
             }
             let url = entry["url"].as_str().unwrap();
@@ -2531,7 +2544,7 @@ mod tests {
             .map(|s| {
                 let url = s["url"].as_str().unwrap();
                 (
-                    s["lang"].as_str().unwrap().to_owned(),
+                    listed_as(s),
                     url.trim_start_matches("http://127.0.0.1:7000").to_owned(),
                 )
             })
@@ -2557,7 +2570,7 @@ mod tests {
         let menu = menu_of(&app).await;
         let langs: Vec<&str> = menu.iter().map(|(l, _)| l.as_str()).collect();
         // A translation on offer is no error: no notice beside it.
-        assert_eq!(langs, vec!["Türkçe çeviri", "eng"]);
+        assert_eq!(langs, vec![TRANSLATION_LABEL, "eng"]);
         let (english, translation) = (&menu[1].1, &menu[0].1);
         let english = srt::parse(&call(&app, english.clone()).await.1);
 
@@ -2594,7 +2607,7 @@ mod tests {
         });
         let app = translated_app(&head, &fits, fresh.clone(), &cache);
         let menu = menu_of(&app).await;
-        assert_eq!(menu[0].0, "Türkçe çeviri");
+        assert_eq!(menu[0].0, TRANSLATION_LABEL);
         let again = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 let body = call(&app, menu[0].1.clone()).await.1;
@@ -2781,11 +2794,9 @@ mod tests {
         assert_eq!(langs, vec![menu::NOTICE_LANG, "eng"]);
     }
 
-    /// Asks as Apple's apps do, which show a menu entry's name (SS-079).
     async fn call(app: &Router, uri: String) -> (StatusCode, String) {
         let request = Request::get(uri)
             .header(header::HOST, "127.0.0.1:7000")
-            .header(header::USER_AGENT, APPLE)
             .body(Body::empty())
             .unwrap();
         let response = app.clone().oneshot(request).await.unwrap();
@@ -2796,8 +2807,6 @@ mod tests {
 
     const SRT: &str = "1\n00:00:01,000 --> 00:00:02,000\nx\n\n";
 
-    const APPLE: &str = "apple-macos/2.1.3 (Mac17,3; macOS 27.2.1)";
-
     fn offered() -> Vec<menu::MenuEntry> {
         vec![menu::MenuEntry {
             lang: "tur".to_owned(),
@@ -2807,54 +2816,49 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn names_go_only_to_apps_that_show_them() {
+    async fn every_app_gets_a_language_code_and_names_go_to_label() {
         let state = AppState::new(TOKEN.to_owned())
             .unwrap()
             .with_subtitle_sources(Vec::new(), "tur".to_owned());
-        let entry = |lang: &str| menu::MenuEntry {
+        let entry = |lang: &str, translated| menu::MenuEntry {
             lang: lang.to_owned(),
             srt: SRT.to_owned(),
-            translated: false,
+            translated,
         };
         state.menus.lock().unwrap().insert(
             "movie/tt1/C.mkv/0".to_owned(),
             vec![
-                entry("tur"),
-                entry("Türkçe çeviri"),
-                entry(menu::NOTICE_LANG),
-                entry("eng"),
+                entry("tur", false),
+                entry("Türkçe çeviri", true),
+                entry(menu::NOTICE_LANG, false),
+                entry("eng", false),
             ],
             menu::now_s(),
             menu::KEEP_FOUND_S,
         );
         let app = router(state);
-        let uri = format!("/{TOKEN}/subtitles/movie/tt1/filename=C.mkv.json");
-        // Android TV sends no User-Agent; an unknown app is treated the same.
-        for agent in [None, Some("okhttp/4.12.0"), Some(APPLE)] {
-            let mut request = Request::get(uri.as_str()).header(header::HOST, "127.0.0.1:7000");
-            if let Some(agent) = agent {
-                request = request.header(header::USER_AGENT, agent);
-            }
-            let response = app
-                .clone()
-                .oneshot(request.body(Body::empty()).unwrap())
-                .await
-                .unwrap();
-            let body = response.into_body().collect().await.unwrap().to_bytes();
-            let list: Value = serde_json::from_slice(&body).unwrap();
-            let langs: Vec<&str> = list["subtitles"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|s| s["lang"].as_str().unwrap())
-                .collect();
-            let expected = if agent == Some(APPLE) {
-                vec!["tur", "Türkçe çeviri", menu::NOTICE_LANG, "eng"]
-            } else {
-                vec!["tur", "tur", "tur", "eng"]
-            };
-            assert_eq!(langs, expected, "{agent:?}");
-        }
+        let (status, body) = call(
+            &app,
+            format!("/{TOKEN}/subtitles/movie/tt1/filename=C.mkv.json"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let list: Value = serde_json::from_str(&body).unwrap();
+        let shown: Vec<(&str, Option<&str>)> = list["subtitles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (s["lang"].as_str().unwrap(), s["label"].as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                ("tur", None),
+                ("tur", Some(TRANSLATION_LABEL)),
+                ("tur", Some(menu::NOTICE_LANG)),
+                ("eng", None),
+            ]
+        );
     }
 
     #[tokio::test]
@@ -2924,7 +2928,7 @@ mod tests {
         let (status, body) = call(&app, format!("/{TOKEN}/sub/0/1.srt")).await;
         assert_eq!((status, body.as_str()), (StatusCode::OK, SRT));
         let fetched = format!(
-            "subtitle fetched entry=0 n=1 bytes={} client={APPLE:?}",
+            "subtitle fetched entry=0 n=1 bytes={} client=none",
             SRT.len()
         );
         assert!(
