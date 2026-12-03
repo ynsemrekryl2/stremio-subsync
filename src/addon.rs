@@ -831,7 +831,10 @@ async fn respond(
     // The filename goes to the dashboard alone, behind the token.
     events::record_labeled(
         "request",
-        format!("subtitles request kind={kind} hints={hints:?}"),
+        format!(
+            "subtitles request kind={kind} hints={hints:?} client={}",
+            client(headers)
+        ),
         hints.filename.clone(),
     );
     // Kept in memory only, to find this request's menu again; on disk only
@@ -964,11 +967,16 @@ fn menu_list(
         .enumerate()
         .map(|(i, offered)| {
             let n = i + 1;
-            json!({
+            let (lang, name) = shown(offered, &state.lang);
+            let mut item = json!({
                 "id": format!("subsync-{entry}-{n}"),
                 "url": format!("{scheme}://{host}/{token}/sub/{entry}/{n}.srt"),
-                "lang": offered.lang,
-            })
+                "lang": lang,
+            });
+            if let Some(name) = name {
+                item["label"] = json!(name);
+            }
+            item
         })
         .collect();
     let offered = subtitles.len();
@@ -990,8 +998,45 @@ fn menu_list(
     ))
 }
 
+/// The name a translation is listed under, in `label` (SS-079).
+const TRANSLATION_LABEL: &str = "SubSync çeviri";
+
+/// The `lang` of a menu entry and the name it is listed under, if any
+/// (SS-079). Every app gets a language code: Android TV makes a group name
+/// from the code alone, so a name in `lang` was a blank group there. An
+/// entry kept under a name (a translation, a notice) goes under `code`, the
+/// language looked for, and keeps its name in `label`, a field outside
+/// Stremio's documented ones that an app may show or leave.
+fn shown(offered: &menu::MenuEntry, code: &str) -> (String, Option<String>) {
+    let lang = &offered.lang;
+    let is_code = lang.len() == 3 && lang.bytes().all(|b| b.is_ascii_lowercase());
+    if is_code {
+        return (lang.clone(), None);
+    }
+    let name = if offered.translated {
+        TRANSLATION_LABEL.to_owned()
+    } else {
+        lang.clone()
+    };
+    let lang = if code.is_empty() { lang } else { code };
+    (lang.to_owned(), Some(name))
+}
+
+/// How the app asking names itself (its `User-Agent`), to tell Stremio's
+/// apps apart (SS-079). Quoted and cut short; `none` when it does not say.
+fn client(headers: &HeaderMap) -> String {
+    match headers
+        .get(header::USER_AGENT)
+        .map(|v| String::from_utf8_lossy(v.as_bytes()))
+    {
+        Some(agent) => format!("{:?}", agent.chars().take(200).collect::<String>()),
+        None => "none".to_owned(),
+    }
+}
+
 async fn menu_srt(
     State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
     Path((token, entry, file)): Path<(String, u64, String)>,
 ) -> Response {
     if !state.authorized(&token) {
@@ -1017,8 +1062,9 @@ async fn menu_srt(
     // Whether Stremio fetches the file again on each pick (SS-042).
     event!(
         "fetch",
-        "subtitle fetched entry={entry} n={n} bytes={}",
-        srt.as_ref().map_or(0, String::len)
+        "subtitle fetched entry={entry} n={n} bytes={} client={}",
+        srt.as_ref().map_or(0, String::len),
+        client(&headers)
     );
     match srt {
         // `no-store`, so a later pick can get a longer file.
@@ -1705,7 +1751,7 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(started.elapsed() < std::time::Duration::from_secs(2));
         let list: Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(list["subtitles"][0]["lang"], menu::NOTICE_LANG);
+        assert_eq!(listed_as(&list["subtitles"][0]), menu::NOTICE_LANG);
         let path = list["subtitles"][0]["url"]
             .as_str()
             .unwrap()
@@ -2453,15 +2499,25 @@ mod tests {
         )
     }
 
+    /// What a menu entry is listed as: its name if it has one, else its
+    /// language (SS-079).
+    fn listed_as(entry: &Value) -> String {
+        entry["label"]
+            .as_str()
+            .or(entry["lang"].as_str())
+            .unwrap()
+            .to_owned()
+    }
+
     /// The menu's languages and the path of each entry's file.
     /// The menu's names, a notice by its kind: every notice has one name,
     /// so its file tells which it is.
     async fn names(app: &Router, list: &Value) -> Vec<String> {
         let mut out = Vec::new();
         for entry in list["subtitles"].as_array().unwrap() {
-            let lang = entry["lang"].as_str().unwrap();
+            let lang = listed_as(entry);
             if lang != menu::NOTICE_LANG {
-                out.push(lang.to_owned());
+                out.push(lang);
                 continue;
             }
             let url = entry["url"].as_str().unwrap();
@@ -2488,7 +2544,7 @@ mod tests {
             .map(|s| {
                 let url = s["url"].as_str().unwrap();
                 (
-                    s["lang"].as_str().unwrap().to_owned(),
+                    listed_as(s),
                     url.trim_start_matches("http://127.0.0.1:7000").to_owned(),
                 )
             })
@@ -2514,7 +2570,7 @@ mod tests {
         let menu = menu_of(&app).await;
         let langs: Vec<&str> = menu.iter().map(|(l, _)| l.as_str()).collect();
         // A translation on offer is no error: no notice beside it.
-        assert_eq!(langs, vec!["Türkçe çeviri", "eng"]);
+        assert_eq!(langs, vec![TRANSLATION_LABEL, "eng"]);
         let (english, translation) = (&menu[1].1, &menu[0].1);
         let english = srt::parse(&call(&app, english.clone()).await.1);
 
@@ -2551,7 +2607,7 @@ mod tests {
         });
         let app = translated_app(&head, &fits, fresh.clone(), &cache);
         let menu = menu_of(&app).await;
-        assert_eq!(menu[0].0, "Türkçe çeviri");
+        assert_eq!(menu[0].0, TRANSLATION_LABEL);
         let again = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 let body = call(&app, menu[0].1.clone()).await.1;
@@ -2760,6 +2816,88 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_app_gets_a_language_code_and_names_go_to_label() {
+        let state = AppState::new(TOKEN.to_owned())
+            .unwrap()
+            .with_subtitle_sources(Vec::new(), "tur".to_owned());
+        let entry = |lang: &str, translated| menu::MenuEntry {
+            lang: lang.to_owned(),
+            srt: SRT.to_owned(),
+            translated,
+        };
+        state.menus.lock().unwrap().insert(
+            "movie/tt1/C.mkv/0".to_owned(),
+            vec![
+                entry("tur", false),
+                entry("Türkçe çeviri", true),
+                entry(menu::NOTICE_LANG, false),
+                entry("eng", false),
+            ],
+            menu::now_s(),
+            menu::KEEP_FOUND_S,
+        );
+        let app = router(state);
+        let (status, body) = call(
+            &app,
+            format!("/{TOKEN}/subtitles/movie/tt1/filename=C.mkv.json"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let list: Value = serde_json::from_str(&body).unwrap();
+        let shown: Vec<(&str, Option<&str>)> = list["subtitles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (s["lang"].as_str().unwrap(), s["label"].as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            vec![
+                ("tur", None),
+                ("tur", Some(TRANSLATION_LABEL)),
+                ("tur", Some(menu::NOTICE_LANG)),
+                ("eng", None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn requests_say_which_app_asked() {
+        let state = AppState::new(TOKEN.to_owned()).unwrap();
+        state.menus.lock().unwrap().insert(
+            "movie/tt1/B.mkv/0".to_owned(),
+            offered(),
+            menu::now_s(),
+            menu::KEEP_FOUND_S,
+        );
+        let app = router(state);
+        let agent = format!("Stremio \"TV\" {}", "x".repeat(300));
+        let before = crate::events::since(0).next;
+        for uri in [
+            format!("/{TOKEN}/subtitles/movie/tt1/filename=B.mkv.json"),
+            format!("/{TOKEN}/sub/0/1.srt"),
+        ] {
+            let request = Request::get(uri)
+                .header(header::HOST, "127.0.0.1:7000")
+                .header(header::USER_AGENT, agent.as_str())
+                .body(Body::empty())
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let shown = format!("client=\"Stremio \\\"TV\\\" {}\"", "x".repeat(187));
+        let events = crate::events::since(before).events;
+        for area in ["request", "fetch"] {
+            assert!(
+                events
+                    .iter()
+                    .any(|e| e.area == area && e.line.ends_with(&shown)),
+                "{area}: {events:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn cached_menu_is_listed_and_served() {
         let state = AppState::new(TOKEN.to_owned()).unwrap();
         state.menus.lock().unwrap().insert(
@@ -2789,7 +2927,10 @@ mod tests {
         let before = crate::events::since(0).next;
         let (status, body) = call(&app, format!("/{TOKEN}/sub/0/1.srt")).await;
         assert_eq!((status, body.as_str()), (StatusCode::OK, SRT));
-        let fetched = format!("subtitle fetched entry=0 n=1 bytes={}", SRT.len());
+        let fetched = format!(
+            "subtitle fetched entry=0 n=1 bytes={} client=none",
+            SRT.len()
+        );
         assert!(
             crate::events::since(before)
                 .events
