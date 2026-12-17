@@ -189,12 +189,38 @@ pub type AnalyzeFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Analysis, TranslateError>> + Send + 'a>>;
 pub type TranslateFuture<'a> =
     Pin<Box<dyn Future<Output = Result<Vec<Line>, TranslateError>> + Send + 'a>>;
+pub type JudgeFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Vec<bool>, TranslateError>> + Send + 'a>>;
+
+/// Subtitles in `lang` to tell apart: human translations from machine ones
+/// (SS-081). Each sample is a few runs of one subtitle's lines.
+#[derive(Clone, PartialEq, Eq)]
+pub struct JudgeRequest {
+    /// ISO 639-2 code of the samples' language.
+    pub lang: String,
+    pub samples: Vec<Vec<String>>,
+}
+
+impl fmt::Debug for JudgeRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JudgeRequest")
+            .field("lang", &self.lang)
+            .field("samples", &self.samples.len())
+            .finish()
+    }
+}
 
 /// A translation model; faked in tests, OpenRouter in SS-038.
 pub trait Translator: Send + Sync {
     fn analyze<'a>(&'a self, request: &'a AnalysisRequest) -> AnalyzeFuture<'a>;
     /// Translated lines for `request.output_ids`, by id.
     fn translate<'a>(&'a self, request: &'a BlockRequest) -> TranslateFuture<'a>;
+    /// For each sample, in order, whether it reads as a machine translation
+    /// (SS-081). A translator that cannot tell refuses, and every subtitle
+    /// stays.
+    fn judge<'a>(&'a self, _request: &'a JudgeRequest) -> JudgeFuture<'a> {
+        Box::pin(async { Err(TranslateError::Permanent) })
+    }
     /// US dollars spent through this translator so far, when it knows
     /// (SS-060).
     fn cost_usd(&self) -> Option<f64> {
