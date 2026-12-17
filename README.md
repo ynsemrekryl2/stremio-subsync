@@ -11,6 +11,10 @@ altyazıyı bulur:
   Tutmayanı hiç göstermez.
 - Hiçbiri uymazsa, dosyaya uyan İngilizce altyazıyı kendi OpenRouter
   anahtarınla çevirir (isteğe bağlı, film başına birkaç sent).
+- Anahtar varsa uyan altyazıları bir dil modeline gösterir ve makine
+  çevirisi olanları ayıklar (video başına yaklaşık 0,25 sent). Hepsi makine
+  çevirisiyse İngilizceyi kendisi çevirir; çevirecek İngilizce yoksa onları
+  yine sunar.
 
 Dosyayı bulmak için **AIOStreams** kullanır (Real-Debrid, TorBox vb. onun
 arkasında).

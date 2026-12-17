@@ -55,6 +55,13 @@ const SAME: Fix = Fix {
 /// Jobs the dashboard lists, newest first.
 const SHOWN: usize = 20;
 
+/// The machine-translation check (SS-081) reads this many runs of
+/// consecutive lines from each subtitle, spread over its length.
+const JUDGE_RUNS: usize = 3;
+const JUDGE_RUN_LINES: usize = 15;
+/// The check waits no longer than this; the menu waits for it.
+const JUDGE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(12);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     /// Waiting for one of the [`PARALLEL`] slots.
@@ -198,6 +205,44 @@ impl Translations {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = settings;
         Ok(())
+    }
+
+    /// For each SRT in the wanted language, in order, whether it reads as
+    /// a machine translation (SS-081): one call to
+    /// [`JUDGE_MODEL`](crate::openrouter::JUDGE_MODEL), whatever model
+    /// translates, with a few runs of each one's lines. `None` when the
+    /// check could not be made, so the caller keeps every subtitle.
+    pub async fn machine_translated(&self, srts: &[&str]) -> Option<Vec<bool>> {
+        if srts.is_empty() {
+            return Some(Vec::new());
+        }
+        let judge = TranslateSettings {
+            model: crate::openrouter::JUDGE_MODEL.to_owned(),
+            reasoning: crate::openrouter::JUDGE_REASONING.to_owned(),
+            clean: false,
+        };
+        let translator = (self.build)(&judge)?;
+        let request = translate::JudgeRequest {
+            lang: self.lang.clone(),
+            samples: srts.iter().map(|srt| judge_sample(srt)).collect(),
+        };
+        let started = Instant::now();
+        let answer = tokio::time::timeout(JUDGE_TIMEOUT, translator.judge(&request)).await;
+        let (verdicts, error) = match answer {
+            Ok(Ok(verdicts)) if verdicts.len() == srts.len() => (Some(verdicts), None),
+            Ok(Ok(_)) => (None, Some("shape")),
+            Ok(Err(err)) => (None, Some(judge_error(err))),
+            Err(_) => (None, Some("timeout")),
+        };
+        event!(
+            "translate",
+            "machine translation check subtitles={} flagged={:?} error={error:?} ms={} cost_usd={:?}",
+            srts.len(),
+            verdicts.as_ref().map(|v| v.iter().filter(|m| **m).count()),
+            started.elapsed().as_millis(),
+            translator.cost_usd()
+        );
+        verdicts
     }
 
     /// The menu entry offering the translation of `english` (an SRT).
@@ -506,6 +551,43 @@ fn label(lang: &str) -> String {
     format!("{name} çeviri")
 }
 
+fn judge_error(err: translate::TranslateError) -> &'static str {
+    match err {
+        translate::TranslateError::Transient => "transient",
+        translate::TranslateError::Permanent => "permanent",
+        translate::TranslateError::BadAnswer => "bad_answer",
+    }
+}
+
+/// What the machine-translation check sees of one SRT: [`JUDGE_RUNS`]
+/// runs of [`JUDGE_RUN_LINES`] cues, at a quarter, half and three quarters
+/// of the way (all of it when it is short). Line breaks stay: a machine
+/// translation keeps the original's.
+pub fn judge_sample(srt: &str) -> Vec<String> {
+    let cues = srt::parse(srt);
+    let texts: Vec<&str> = cues
+        .iter()
+        .map(|c| c.text.trim())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if texts.len() <= JUDGE_RUNS * JUDGE_RUN_LINES {
+        return texts.into_iter().map(str::to_owned).collect();
+    }
+    let mut lines = Vec::new();
+    for run in 1..=JUDGE_RUNS {
+        let start = (texts.len() * run / (JUDGE_RUNS + 1)).min(texts.len() - JUDGE_RUN_LINES);
+        if !lines.is_empty() {
+            lines.push("[…]".to_owned());
+        }
+        lines.extend(
+            texts[start..start + JUDGE_RUN_LINES]
+                .iter()
+                .map(|t| (*t).to_owned()),
+        );
+    }
+    lines
+}
+
 /// The file for a translation that has reached `done` (a prefix of
 /// `english`, translated): those lines, then the rest in English, the first
 /// of them opening with how far it is and how to get more.
@@ -529,6 +611,32 @@ pub fn partial(english: &[Cue], done: &[Cue]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn judge_sample_takes_three_runs_of_a_long_subtitle_and_all_of_a_short_one() {
+        let srt = |n: usize| {
+            (0..n)
+                .map(|i| {
+                    let (m, s) = (i / 60, i % 60);
+                    format!(
+                        "{}\n00:{m:02}:{s:02},000 --> 00:{m:02}:{s:02},500\nline {i}\n",
+                        i + 1
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let short = judge_sample(&srt(10));
+        assert_eq!(short.len(), 10);
+        assert_eq!(short[0], "line 0");
+
+        let long = judge_sample(&srt(200));
+        assert_eq!(long.len(), JUDGE_RUNS * JUDGE_RUN_LINES + JUDGE_RUNS - 1);
+        assert_eq!(long[0], "line 50");
+        assert_eq!(long[JUDGE_RUN_LINES], "[…]");
+        assert_eq!(long[JUDGE_RUN_LINES + 1], "line 100");
+        assert_eq!(long.last().unwrap(), "line 164");
+    }
 
     fn cue(i: u64, text: &str) -> Cue {
         Cue {

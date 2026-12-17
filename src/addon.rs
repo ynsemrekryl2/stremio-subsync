@@ -1283,14 +1283,63 @@ async fn build_menu(
         state.label_mode,
     )
     .await;
+    // Machine translations that fit are held back (SS-081): the English
+    // that fits, translated by us, reads better. They are offered only
+    // when there is nothing to translate.
+    let mut machine = Vec::new();
     let notice = match wanted {
-        Ok(entries) if !entries.is_empty() => return Ok(Built::Found(entries)),
+        Ok(entries) if !entries.is_empty() => {
+            let (human, flagged) = screen(state, entries).await;
+            if !human.is_empty() {
+                return Ok(Built::Found(human));
+            }
+            machine = flagged;
+            Notice::NoneAccepted
+        }
         Ok(_) => Notice::NoneAccepted,
         Err(Notice::NoCandidates) => Notice::NoCandidates,
         Err(notice) => return Err(notice),
     };
     let fallback = fallback(state, &kind, &id, hints.filename.as_deref(), rulers).await;
+    if !machine.is_empty() && (fallback.is_empty() || state.translations.is_none()) {
+        event!(
+            "m5",
+            "machine translations offered: nothing to translate instead"
+        );
+        return Ok(Built::Found(machine));
+    }
     Ok(Built::Missing(notice, fallback))
+}
+
+/// Accepted subtitles split by the machine-translation check (SS-081):
+/// those that read as human translations, and those that do not. Without
+/// a translator, in labeling mode, or when the check fails, every one
+/// counts as human.
+async fn screen(
+    state: &AppState,
+    entries: Vec<menu::MenuEntry>,
+) -> (Vec<menu::MenuEntry>, Vec<menu::MenuEntry>) {
+    let Some(translations) = state.translations.as_ref().filter(|_| !state.label_mode) else {
+        return (entries, Vec::new());
+    };
+    let srts: Vec<&str> = entries.iter().map(|e| e.srt.as_str()).collect();
+    let Some(verdicts) = translations.machine_translated(&srts).await else {
+        return (entries, Vec::new());
+    };
+    let (machine, human): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .zip(verdicts)
+        .partition(|(_, machine)| *machine);
+    event!(
+        "m5",
+        "machine translation check kept={} held_back={}",
+        human.len(),
+        machine.len()
+    );
+    (
+        human.into_iter().map(|(e, _)| e).collect(),
+        machine.into_iter().map(|(e, _)| e).collect(),
+    )
 }
 
 /// The best subtitle in the fallback language that fits the ruler, or none
@@ -2497,6 +2546,110 @@ mod tests {
                     .with_settings_file(cache.join("settings.json")),
                 ),
         )
+    }
+
+    /// Calls every subtitle it is shown a machine translation, or none;
+    /// translates nothing (SS-081).
+    struct Judge {
+        machine: bool,
+        judged: Mutex<Vec<usize>>,
+    }
+
+    impl crate::translate::Translator for Judge {
+        fn analyze<'a>(
+            &'a self,
+            _request: &'a crate::translate::AnalysisRequest,
+        ) -> crate::translate::AnalyzeFuture<'a> {
+            Box::pin(std::future::pending())
+        }
+
+        fn translate<'a>(
+            &'a self,
+            _request: &'a crate::translate::BlockRequest,
+        ) -> crate::translate::TranslateFuture<'a> {
+            Box::pin(std::future::pending())
+        }
+
+        fn judge<'a>(
+            &'a self,
+            request: &'a crate::translate::JudgeRequest,
+        ) -> crate::translate::JudgeFuture<'a> {
+            self.judged.lock().unwrap().push(request.samples.len());
+            let machine = self.machine;
+            let count = request.samples.len();
+            Box::pin(async move { Ok(vec![machine; count]) })
+        }
+    }
+
+    #[tokio::test]
+    async fn machine_translations_give_way_to_our_translation() {
+        let (head, fits, _) = film();
+        // (judged machine, English on offer) → menu.
+        let cases = [
+            (false, true, vec!["tur"]),
+            (true, true, vec![TRANSLATION_LABEL, "eng"]),
+            // Nothing to translate instead: the machine translation stays.
+            (true, false, vec!["tur"]),
+        ];
+        for (i, (machine, english, menu)) in cases.into_iter().enumerate() {
+            let mut srt = std::collections::HashMap::new();
+            srt.insert("tur", fits.clone());
+            if english {
+                srt.insert("eng", fits.clone());
+            }
+            let source = Arc::new(LangSubtitles {
+                srt,
+                searched: Mutex::new(Vec::new()),
+            });
+            let judge = Arc::new(Judge {
+                machine,
+                judged: Mutex::new(Vec::new()),
+            });
+            let built = judge.clone();
+            let models = Arc::new(Mutex::new(Vec::new()));
+            let asked = models.clone();
+            let app = router(
+                AppState::new(TOKEN.to_owned())
+                    .unwrap()
+                    .with_stream_source(Arc::new(ProbeStream))
+                    .with_range_reader(Arc::new(ProbeRange(
+                        Arc::new(tokio::sync::Notify::new()),
+                        head.clone(),
+                    )))
+                    .with_subtitle_sources(vec![source], "tur".to_owned())
+                    .with_fallback_lang("eng".to_owned())
+                    .with_translations(
+                        crate::translations::Translations::new(
+                            Box::new(move |chosen| {
+                                asked.lock().unwrap().push(chosen.model.clone());
+                                Some(built.clone() as Arc<dyn crate::translate::Translator>)
+                            }),
+                            TranslateSettings {
+                                model: "test/model".to_owned(),
+                                reasoning: settings::MODEL_DEFAULT.to_owned(),
+                                clean: false,
+                            },
+                            "tur".to_owned(),
+                            None,
+                        )
+                        .unwrap(),
+                    ),
+            );
+            let langs: Vec<String> = menu_of(&app).await.into_iter().map(|(l, _)| l).collect();
+            assert_eq!(langs, menu, "case {i}");
+            assert_eq!(
+                *judge.judged.lock().unwrap(),
+                vec![1],
+                "case {i}: one check"
+            );
+            assert!(
+                models
+                    .lock()
+                    .unwrap()
+                    .contains(&crate::openrouter::JUDGE_MODEL.to_owned()),
+                "case {i}: the check's own model"
+            );
+        }
     }
 
     /// What a menu entry is listed as: its name if it has one, else its
